@@ -1,0 +1,143 @@
+# Foreman + OIDC (via Apache mod_auth_openidc) for local evaluation.
+#
+# Only the `proxy` service is published. Foreman trusts REMOTE_USER* headers
+# for login, so it must never be reachable except through the proxy, which
+# strips any client-supplied copies of those headers.
+
+x-foreman: &foreman
+  # Built from the upstream source tag so it runs natively on amd64 and arm64
+  # (the published quay.io image is amd64-only). First build takes a while.
+  image: foreman-local:${FOREMAN_VERSION:-5.0.1}
+  environment: &foreman-env
+    DATABASE_URL: postgres://foreman:${POSTGRES_PASSWORD}@db/foreman?pool=5
+    RAILS_ENV: production
+    RAILS_MAX_THREADS: "5"
+    FOREMAN_FQDN: ${FOREMAN_HOSTNAME:-localhost}
+    FOREMAN_DOMAIN: ${FOREMAN_DOMAIN:-localdomain}
+    FOREMAN_RAILS_CACHE_STORE_TYPE: redis
+    FOREMAN_RAILS_CACHE_STORE_URLS: redis://redis-cache:6379/0
+    DYNFLOW_REDIS_URL: redis://redis-tasks:6379/0
+    REDIS_PROVIDER: DYNFLOW_REDIS_URL
+    SECRET_KEY_BASE: ${SECRET_KEY_BASE:?set SECRET_KEY_BASE in .env}
+    ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set ENCRYPTION_KEY in .env}
+  volumes:
+    # Without this Foreman generates a per-container secret_key_base, so
+    # sessions break on every restart. Pin it from .env.
+    - ./foreman/local_secret_token.rb:/home/foreman/config/initializers/local_secret_token.rb:ro
+  restart: unless-stopped
+  depends_on: &foreman-deps
+    db:
+      condition: service_healthy
+    redis-cache:
+      condition: service_started
+    redis-tasks:
+      condition: service_started
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: foreman
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: foreman
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U foreman -d foreman"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  redis-cache:
+    image: redis:7
+    restart: unless-stopped
+
+  redis-tasks:
+    image: redis:7
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-tasks:/data
+    restart: unless-stopped
+
+  # One-shot: migrate, seed (creates `admin`), then apply OIDC settings and
+  # group mappings. Idempotent; runs on every `docker compose up`.
+  init:
+    <<: *foreman
+    build:
+      context: ./foreman/image
+      args:
+        FOREMAN_VERSION: ${FOREMAN_VERSION:-5.0.1}
+    restart: "no"
+    command:
+      - /bin/sh
+      - -c
+      - >-
+        if [ "$$SEED_ADMIN_PASSWORD" = change-me ]; then echo 'Set FOREMAN_ADMIN_PASSWORD in .env' >&2; exit 1; fi &&
+        bundle exec rake db:migrate &&
+        bundle exec rake db:seed &&
+        bundle exec rails runner /bootstrap/bootstrap.rb
+    environment:
+      <<: *foreman-env
+      SEED_ADMIN_PASSWORD: ${FOREMAN_ADMIN_PASSWORD:?set FOREMAN_ADMIN_PASSWORD in .env}
+      FOREMAN_URL: ${FOREMAN_URL:-http://localhost:8080}
+      OIDC_ADMIN_GROUPS: ${OIDC_ADMIN_GROUPS:-}
+    volumes:
+      - ./foreman/local_secret_token.rb:/home/foreman/config/initializers/local_secret_token.rb:ro
+      - ./foreman/bootstrap.rb:/bootstrap/bootstrap.rb:ro
+
+  foreman:
+    <<: *foreman
+    command: bundle exec bin/rails server -b 0.0.0.0 -p 3000
+    depends_on:
+      <<: *foreman-deps
+      init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 3000 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 5m
+
+  orchestrator:
+    <<: *foreman
+    command: bundle exec sidekiq -r ./extras/dynflow-sidekiq.rb -c 1 -q dynflow_orchestrator
+    depends_on:
+      <<: *foreman-deps
+      init:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *foreman
+    command: bundle exec sidekiq -r ./extras/dynflow-sidekiq.rb -c 15 -q default,1 -q remote_execution,1
+    depends_on:
+      <<: *foreman-deps
+      init:
+        condition: service_completed_successfully
+
+  proxy:
+    image: foreman-oidc-proxy
+    build: ./proxy
+    environment:
+      FOREMAN_URL: ${FOREMAN_URL:-http://localhost:8080}
+      OIDC_PROVIDER_METADATA_URL: ${OIDC_ISSUER:?set OIDC_ISSUER in .env}/.well-known/openid-configuration
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:?set OIDC_CLIENT_ID in .env}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:?set OIDC_CLIENT_SECRET in .env}
+      OIDC_CRYPTO_PASSPHRASE: ${OIDC_CRYPTO_PASSPHRASE:?set OIDC_CRYPTO_PASSPHRASE in .env}
+      OIDC_SCOPES: ${OIDC_SCOPES:-openid email profile}
+      OIDC_TOKEN_AUTH: ${OIDC_TOKEN_AUTH:-client_secret_basic}
+      OIDC_USERNAME_CLAIM: ${OIDC_USERNAME_CLAIM:-preferred_username}
+      OIDC_GROUPS_CLAIM: ${OIDC_GROUPS_CLAIM:-groups}
+      OIDC_REQUIRE: ${OIDC_REQUIRE:-valid-user}
+      FORWARDED_PROTO: ${FORWARDED_PROTO:-http}
+    ports:
+      - "127.0.0.1:${FOREMAN_PORT:-8080}:80"
+    depends_on:
+      foreman:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  db:
+  redis-tasks:
